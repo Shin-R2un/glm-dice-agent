@@ -30,7 +30,7 @@ def roll_dice(sides: int = 6, count: int = 1) -> list[int]:
     return [random.randint(1, sides) for _ in range(count)]
 
 
-def parse_dice_request(text: str) -> tuple[int, int] | None:
+def parse_dice_request(text: str) -> tuple | None:
     """Parse dice notation: 'd20', '3d6', 'd20 c5', 'd20 c5 i3'
     
     Returns:
@@ -86,8 +86,13 @@ async def continuous_roll_worker(task_id: str, count: int, sides: int, times: in
         # Check if task was canceled
         current_task = await _task_store.get(task_id)
         if current_task and current_task.status.state == TaskState.canceled:
-            from a2a.server.agent_execution import update_task_message
-            update_task_message(current_task, f"❌ Cancelled after {i} rolls. Results: {results_log}")
+            current_task.history.append(
+                Message(
+                    role=Role.agent,
+                    parts=[TextPart(text=f"❌ Cancelled after {i} rolls. Results: {results_log}")],
+                    messageId=str(uuid.uuid4()),
+                )
+            )
             await _task_store.save(current_task)
             return
         
@@ -104,19 +109,30 @@ async def continuous_roll_worker(task_id: str, count: int, sides: int, times: in
         msg = f"[{timestamp}] Roll #{i+1}/{times}: 🎲 {count}d{sides} → **{total}**"
         
         # Update task
-        from a2a.server.agent_execution import update_task_message
         current_task = await _task_store.get(task_id)
         if current_task:
-            update_task_message(current_task, msg)
+            current_task.history.append(
+                Message(
+                    role=Role.agent,
+                    parts=[TextPart(text=msg)],
+                    messageId=str(uuid.uuid4()),
+                )
+            )
             await _task_store.save(current_task)
     
     # Complete
-    from a2a.server.agent_execution import update_task_message, complete_task
     current_task = await _task_store.get(task_id)
     if current_task:
         avg = sum(results_log) / len(results_log)
         summary = f"📊 Done! {times} rolls. Results: {results_log}, Avg: {avg:.1f}"
-        complete_task(current_task, summary)
+        current_task.status = TaskStatus(state=TaskState.completed)
+        current_task.history.append(
+            Message(
+                role=Role.agent,
+                parts=[TextPart(text=summary)],
+                messageId=str(uuid.uuid4()),
+            )
+        )
         await _task_store.save(current_task)
     
     # Cleanup
@@ -131,6 +147,9 @@ class DiceAgentExecutor(AgentExecutor):
         # Parse dice request
         dice = parse_dice_request(user_input)
         
+        # Get context_id for response (ensures request/response share same session)
+        ctx_id = context.context_id
+        
         # Task-based roll: has interval (4-tuple)
         if dice and len(dice) == 4:
             count, sides, times, interval = dice
@@ -139,7 +158,7 @@ class DiceAgentExecutor(AgentExecutor):
             # Create and store task
             task = Task(
                 id=task_id,
-                contextId=task_id,
+                contextId=ctx_id,  # Use the request's context_id
                 status=TaskStatus(state=TaskState.working),
                 history=[
                     Message(
@@ -156,7 +175,7 @@ class DiceAgentExecutor(AgentExecutor):
             _active_tasks[task_id] = worker
             
             response = f"🎲 Started {count}d{sides} roll ({times} times, {interval}s interval)\n📋 Task ID: `{task_id}`\n\nUse `pfs task show glm-dice {task_id}` to check progress!"
-            await event_queue.enqueue_event(new_agent_text_message(response))
+            await event_queue.enqueue_event(new_agent_text_message(response, context_id=ctx_id))
             return
 
         # Immediate roll (single or multiple at once)
@@ -168,12 +187,12 @@ class DiceAgentExecutor(AgentExecutor):
                 response = f"🎲 d{sides} → **{results[0]}**"
             else:
                 response = f"🎲 {count}d{sides} → {results} (total: **{total}**)"
-            await event_queue.enqueue_event(new_agent_text_message(response))
+            await event_queue.enqueue_event(new_agent_text_message(response, context_id=ctx_id))
             return
 
         # No dice request
         response = "🎲 Tell me what to roll! Examples: 'roll d20', 'roll d20 c5', 'roll d20 c5 i3'"
-        await event_queue.enqueue_event(new_agent_text_message(response))
+        await event_queue.enqueue_event(new_agent_text_message(response, context_id=ctx_id))
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         pass
