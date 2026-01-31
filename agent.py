@@ -31,72 +31,48 @@ def roll_dice(sides: int = 6, count: int = 1) -> list[int]:
 
 
 def parse_dice_request(text: str) -> tuple[int, int] | None:
-    import re
-    match = re.search(r'(\d+)?d\s*(\d+)', text.lower())
-    if match:
-        count = int(match.group(1)) if match.group(1) else 1
-        sides = int(match.group(2))
-        return (count, sides)
-    return None
-
-
-def parse_continuous_request(text: str) -> tuple[int, int, int] | None:
-    """Parse 'continuous d20 x5' or 'keep rolling d6 3 times'"""
+    """Parse dice notation: 'd20', '3d6', 'd20 c5', 'd20 c5 i3'
+    
+    Returns:
+        (count, sides) for immediate rolls
+        (count, sides, times, interval) for task-based rolls
+    """
     import re
     text_lower = text.lower()
-    if 'continuous' in text_lower or 'keep' in text_lower or 'times' in text_lower:
-        dice_match = re.search(r'(\d+)?d\s*(\d+)', text_lower)
-        times_match = re.search(r'(\d+)\s*(?:times|x|回)', text_lower) or re.search(r'x\s*(\d+)', text_lower)
-        if dice_match:
-            count = int(dice_match.group(1)) if dice_match.group(1) else 1
-            sides = int(dice_match.group(2))
-            times = int(times_match.group(1)) if times_match else 5
-            return (count, sides, times)
-    return None
+    
+    # Parse dice notation: (count)d(sides)
+    dice_match = re.search(r'(\d+)?d\s*(\d+)', text_lower)
+    if not dice_match:
+        return None
+    
+    count = int(dice_match.group(1)) if dice_match.group(1) else 1
+    sides = int(dice_match.group(2))
+    
+    # Parse count (c): 'c5' = 5 times
+    count_match = re.search(r'c(\d+)', text_lower)
+    times = int(count_match.group(1)) if count_match else 1
+    
+    # Parse interval (i): 'i3' = 3 seconds
+    interval_match = re.search(r'i(\d+)', text_lower)
+    interval = int(interval_match.group(1)) if interval_match else None
+    
+    # If interval specified, return task parameters
+    if interval:
+        return (count, sides, times, interval)
+    
+    # If times > 1 but no interval, do all rolls immediately
+    if times > 1:
+        results = []
+        for _ in range(times):
+            results.extend(roll_dice(sides, count))
+        # Return as immediate roll with all results
+        return (count * times, sides)
+    
+    # Single roll
+    return (count, sides)
 
 
-def create_task(task_id: str, initial_message: str) -> Task:
-    """Create a new Task object"""
-    return Task(
-        id=task_id,
-        contextId=task_id,  # Use task_id as context_id
-        status=TaskStatus(state=TaskState.working),
-        history=[
-            Message(
-                role=Role.user,
-                parts=[TextPart(text=initial_message)],
-                messageId=str(uuid.uuid4()),
-            )
-        ],
-    )
-
-
-def update_task_message(task: Task, message: str) -> Task:
-    """Add a message to task history"""
-    task.history.append(
-        Message(
-            role=Role.agent,
-            parts=[TextPart(text=message)],
-            messageId=str(uuid.uuid4()),
-        )
-    )
-    return task
-
-
-def complete_task(task: Task, final_message: str) -> Task:
-    """Mark task as completed"""
-    task.status = TaskStatus(state=TaskState.completed)
-    update_task_message(task, final_message)
-    return task
-
-
-def cancel_task(task: Task) -> Task:
-    """Mark task as canceled"""
-    task.status = TaskStatus(state=TaskState.canceled)
-    return task
-
-
-async def continuous_roll_worker(task_id: str, count: int, sides: int, times: int):
+async def continuous_roll_worker(task_id: str, count: int, sides: int, times: int, interval: int):
     """Background worker for continuous dice rolling"""
     global _task_store
     
@@ -110,13 +86,14 @@ async def continuous_roll_worker(task_id: str, count: int, sides: int, times: in
         # Check if task was canceled
         current_task = await _task_store.get(task_id)
         if current_task and current_task.status.state == TaskState.canceled:
+            from a2a.server.agent_execution import update_task_message
             update_task_message(current_task, f"❌ Cancelled after {i} rolls. Results: {results_log}")
             await _task_store.save(current_task)
             return
         
-        # Wait 5 seconds (except for first roll)
+        # Wait (except for first roll)
         if i > 0:
-            await asyncio.sleep(5)
+            await asyncio.sleep(interval)
         
         # Roll!
         results = roll_dice(sides, count)
@@ -127,12 +104,14 @@ async def continuous_roll_worker(task_id: str, count: int, sides: int, times: in
         msg = f"[{timestamp}] Roll #{i+1}/{times}: 🎲 {count}d{sides} → **{total}**"
         
         # Update task
+        from a2a.server.agent_execution import update_task_message
         current_task = await _task_store.get(task_id)
         if current_task:
             update_task_message(current_task, msg)
             await _task_store.save(current_task)
     
     # Complete
+    from a2a.server.agent_execution import update_task_message, complete_task
     current_task = await _task_store.get(task_id)
     if current_task:
         avg = sum(results_log) / len(results_log)
@@ -149,27 +128,39 @@ class DiceAgentExecutor(AgentExecutor):
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         user_input = context.get_user_input()
 
-        # Check for continuous roll - start background task
-        continuous = parse_continuous_request(user_input)
-        if continuous:
-            count, sides, times = continuous
+        # Parse dice request
+        dice = parse_dice_request(user_input)
+        
+        # Task-based roll: has interval (4-tuple)
+        if dice and len(dice) == 4:
+            count, sides, times, interval = dice
             task_id = f"dice-{uuid.uuid4().hex[:8]}"
             
             # Create and store task
-            task = create_task(task_id, user_input)
+            task = Task(
+                id=task_id,
+                contextId=task_id,
+                status=TaskStatus(state=TaskState.working),
+                history=[
+                    Message(
+                        role=Role.user,
+                        parts=[TextPart(text=user_input)],
+                        messageId=str(uuid.uuid4()),
+                    )
+                ],
+            )
             await _task_store.save(task)
             
             # Start background worker
-            worker = asyncio.create_task(continuous_roll_worker(task_id, count, sides, times))
+            worker = asyncio.create_task(continuous_roll_worker(task_id, count, sides, times, interval))
             _active_tasks[task_id] = worker
             
-            response = f"🎲 Started continuous {count}d{sides} roll ({times} times, 5s interval)\n📋 Task ID: `{task_id}`\n\nUse `pfs task get glm-dice {task_id}` to check progress!"
+            response = f"🎲 Started {count}d{sides} roll ({times} times, {interval}s interval)\n📋 Task ID: `{task_id}`\n\nUse `pfs task show glm-dice {task_id}` to check progress!"
             await event_queue.enqueue_event(new_agent_text_message(response))
             return
 
-        # Normal single roll
-        dice = parse_dice_request(user_input)
-        if dice:
+        # Immediate roll (single or multiple at once)
+        if dice and len(dice) == 2:
             count, sides = dice
             results = roll_dice(sides, count)
             total = sum(results)
@@ -177,9 +168,11 @@ class DiceAgentExecutor(AgentExecutor):
                 response = f"🎲 d{sides} → **{results[0]}**"
             else:
                 response = f"🎲 {count}d{sides} → {results} (total: **{total}**)"
-        else:
-            response = "🎲 Tell me what to roll! Examples: 'roll d20', 'continuous d6 x5'"
+            await event_queue.enqueue_event(new_agent_text_message(response))
+            return
 
+        # No dice request
+        response = "🎲 Tell me what to roll! Examples: 'roll d20', 'roll d20 c5', 'roll d20 c5 i3'"
         await event_queue.enqueue_event(new_agent_text_message(response))
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -284,7 +277,7 @@ async def handle_tasks_cancel(request_id, params) -> dict:
                 "error": {"code": -32001, "message": f"Task {task_id} not found"}}
     
     # Cancel the task
-    cancel_task(task)
+    task.status = TaskStatus(state=TaskState.canceled)
     await _task_store.save(task)
     
     # Cancel the worker if running
@@ -347,14 +340,14 @@ def main():
             name="Roll Dice",
             description="Roll dice instantly (d4, d6, d8, d10, d12, d20, d100)",
             tags=["dice", "random"],
-            examples=["roll a d20", "roll 2d6"],
+            examples=["roll d20", "roll 2d6"],
         ),
         AgentSkill(
             id="continuous_roll",
             name="Continuous Roll (Task)",
-            description="Start a background task that rolls dice every 5 seconds",
+            description="Start a background task that rolls dice at specified intervals",
             tags=["dice", "task", "async"],
-            examples=["continuous d20 x5", "keep rolling d6 3 times"],
+            examples=["roll d20 c5 i3", "roll 3d6 c10 i2"],
         ),
     ]
 
@@ -362,7 +355,7 @@ def main():
         name="GLM Dice Agent",
         description="Dice rolling with async task support for testing pfs task commands!",
         url="http://localhost:9998/",
-        version="1.2.0",
+        version="1.3.0",
         default_input_modes=["text"],
         default_output_modes=["text"],
         capabilities=AgentCapabilities(
@@ -387,11 +380,11 @@ def main():
     a2a_app = a2a_server.build()
     app = CustomMiddleware(a2a_app)
 
-    print("🎲 GLM Dice Agent v1.2.0")
+    print("🎲 GLM Dice Agent v1.3.0")
     print("   http://localhost:9998")
     print("   Skills: dice_roll, continuous_roll")
     print("")
-    print("   Test with: 'continuous d20 x3'")
+    print("   Test with: 'roll d20 c5 i3'")
     print("   Then: pfs task ls glm-dice")
     uvicorn.run(app, host="0.0.0.0", port=9998)
 
