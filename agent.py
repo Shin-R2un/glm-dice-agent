@@ -8,7 +8,7 @@ import random
 import asyncio
 import uuid
 from datetime import datetime
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from a2a.server.apps import A2AStarletteApplication
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import InMemoryTaskStore
@@ -198,6 +198,66 @@ class DiceAgentExecutor(AgentExecutor):
         pass
 
 
+async def sse_generator(user_input: str) -> str:
+    """Generate SSE events for dice rolling"""
+    task_id = f"dice-{uuid.uuid4().hex[:8]}"
+    
+    # Send initial working status
+    yield f"data: {json.dumps({'type':'status','taskId':task_id,'status':'working'})}\n\n"
+    
+    # Parse dice request
+    dice = parse_dice_request(user_input)
+    
+    # Task-based roll: has interval (4-tuple)
+    if dice and len(dice) == 4:
+        count, sides, times, interval = dice
+        
+        for i in range(times):
+            # Wait (except for first roll)
+            if i > 0:
+                await asyncio.sleep(interval)
+            
+            # Roll!
+            results = roll_dice(sides, count)
+            total = sum(results) if count > 1 else results[0]
+            
+            timestamp = datetime.now().strftime("%H:%M:%S")
+            msg = f"[{timestamp}] Roll #{i+1}: 🎲 d{sides} → {total}"
+            
+            # Send message event
+            yield f"data: {json.dumps({'message':{'role':'assistant','parts':[{'text':msg}]}})}\n\n"
+        
+        # Send completed status
+        yield f"data: {json.dumps({'type':'status','taskId':task_id,'status':'completed','final':True})}\n\n"
+        return
+    
+    # Immediate roll (single or multiple at once)
+    if dice and len(dice) == 2:
+        count, sides = dice
+        results = roll_dice(sides, count)
+        total = sum(results)
+        if count == 1:
+            msg = f"🎲 d{sides} → {results[0]}"
+        else:
+            msg = f"🎲 {count}d{sides} → {results} (total: {total})"
+        
+        # Send message event
+        yield f"data: {json.dumps({'message':{'role':'assistant','parts':[{'text':msg}]}})}\n\n"
+        
+        # Send completed status
+        yield f"data: {json.dumps({'type':'status','taskId':task_id,'status':'completed','final':True})}\n\n"
+        return
+    
+    # No dice request
+    msg = "🎲 Tell me what to roll! Examples: 'roll d20', 'roll d20 c5', 'roll d20 c5 i3'"
+    
+    # Send message event
+    yield f"data: {json.dumps({'message':{'role':'assistant','parts':[{'text':msg}]}})}\n\n"
+    
+    # Send completed status
+    yield f"data: {json.dumps({'type':'status','taskId':task_id,'status':'completed','final':True})}\n\n"
+
+
 async def handle_jsonrpc(body: dict) -> dict | None:
     """Handle custom JSON-RPC methods"""
     method = body.get("method", "")
@@ -315,12 +375,43 @@ async def handle_tasks_cancel(request_id, params) -> dict:
 
 
 class CustomMiddleware:
-    """Middleware to intercept custom methods"""
+    """Middleware to intercept custom methods and SSE streaming"""
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and scope["method"] == "POST":
+            # Check for SSE stream endpoint
+            if scope["path"] == "/message/stream":
+                message = await receive()
+                if message["type"] == "http.request":
+                    body = message.get("body", b"")
+                    try:
+                        data = json.loads(body)
+                        params = data.get("params", {})
+                        user_message = params.get("message", {})
+                        parts = user_message.get("parts", [])
+                        if parts:
+                            user_input = parts[0].get("text", "")
+                        else:
+                            user_input = ""
+                        
+                        response = StreamingResponse(
+                            sse_generator(user_input),
+                            media_type="text/event-stream"
+                        )
+                        await response(scope, receive, send)
+                        return
+                    except Exception as e:
+                        # Return error response
+                        error_response = JSONResponse({
+                            "jsonrpc": "2.0",
+                            "id": data.get("id", 1) if data else 1,
+                            "error": {"code": -32603, "message": str(e)}
+                        })
+                        await error_response(scope, receive, send)
+                        return
+
             message = await receive()
             if message["type"] == "http.request":
                 body = message.get("body", b"")
@@ -378,7 +469,7 @@ def main():
         default_input_modes=["text"],
         default_output_modes=["text"],
         capabilities=AgentCapabilities(
-            streaming=False,
+            streaming=True,
             state_transition_history=True,
         ),
         skills=skills,
