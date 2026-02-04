@@ -198,12 +198,18 @@ class DiceAgentExecutor(AgentExecutor):
         pass
 
 
-async def sse_generator(user_input: str) -> str:
-    """Generate SSE events for dice rolling"""
+def _sse_event(request_id, data: dict) -> str:
+    """Wrap SSE data in JSON-RPC result envelope"""
+    envelope = {"jsonrpc": "2.0", "id": request_id, "result": data}
+    return f"data: {json.dumps(envelope)}\n\n"
+
+
+async def sse_generator(user_input: str, request_id=1) -> str:
+    """Generate SSE events for dice rolling (JSON-RPC wrapped)"""
     task_id = f"dice-{uuid.uuid4().hex[:8]}"
     
     # Send initial working status
-    yield f"data: {json.dumps({'type':'status','taskId':task_id,'status':'working'})}\n\n"
+    yield _sse_event(request_id, {'type':'status','taskId':task_id,'status':'working'})
     
     # Parse dice request
     dice = parse_dice_request(user_input)
@@ -222,13 +228,18 @@ async def sse_generator(user_input: str) -> str:
             total = sum(results) if count > 1 else results[0]
             
             timestamp = datetime.now().strftime("%H:%M:%S")
-            msg = f"[{timestamp}] Roll #{i+1}: 🎲 d{sides} → {total}"
+            msg = f"[{timestamp}] Roll #{i+1}/{times}: 🎲 {'%dd%d' % (count, sides)} → {total}"
             
-            # Send message event
-            yield f"data: {json.dumps({'message':{'role':'assistant','parts':[{'text':msg}]}})}\n\n"
+            # Send status update with message
+            yield _sse_event(request_id, {
+                'type': 'status',
+                'taskId': task_id,
+                'status': 'working',
+                'message': {'role': 'assistant', 'parts': [{'text': msg}]}
+            })
         
         # Send completed status
-        yield f"data: {json.dumps({'type':'status','taskId':task_id,'status':'completed','final':True})}\n\n"
+        yield _sse_event(request_id, {'type':'status','taskId':task_id,'status':'completed','final':True})
         return
     
     # Immediate roll (single or multiple at once)
@@ -241,21 +252,27 @@ async def sse_generator(user_input: str) -> str:
         else:
             msg = f"🎲 {count}d{sides} → {results} (total: {total})"
         
-        # Send message event
-        yield f"data: {json.dumps({'message':{'role':'assistant','parts':[{'text':msg}]}})}\n\n"
-        
-        # Send completed status
-        yield f"data: {json.dumps({'type':'status','taskId':task_id,'status':'completed','final':True})}\n\n"
+        # Send status with message
+        yield _sse_event(request_id, {
+            'type': 'status',
+            'taskId': task_id,
+            'status': 'completed',
+            'message': {'role': 'assistant', 'parts': [{'text': msg}]},
+            'final': True
+        })
         return
     
     # No dice request
     msg = "🎲 Tell me what to roll! Examples: 'roll d20', 'roll d20 c5', 'roll d20 c5 i3'"
     
-    # Send message event
-    yield f"data: {json.dumps({'message':{'role':'assistant','parts':[{'text':msg}]}})}\n\n"
-    
-    # Send completed status
-    yield f"data: {json.dumps({'type':'status','taskId':task_id,'status':'completed','final':True})}\n\n"
+    # Send status with message
+    yield _sse_event(request_id, {
+        'type': 'status',
+        'taskId': task_id,
+        'status': 'completed',
+        'message': {'role': 'assistant', 'parts': [{'text': msg}]},
+        'final': True
+    })
 
 
 async def handle_jsonrpc(body: dict) -> dict | None:
@@ -388,6 +405,7 @@ class CustomMiddleware:
                     body = message.get("body", b"")
                     try:
                         data = json.loads(body)
+                        request_id = data.get("id", 1)
                         params = data.get("params", {})
                         user_message = params.get("message", {})
                         parts = user_message.get("parts", [])
@@ -397,7 +415,7 @@ class CustomMiddleware:
                             user_input = ""
                         
                         response = StreamingResponse(
-                            sse_generator(user_input),
+                            sse_generator(user_input, request_id=request_id),
                             media_type="text/event-stream"
                         )
                         await response(scope, receive, send)
